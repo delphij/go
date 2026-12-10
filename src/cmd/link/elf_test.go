@@ -803,3 +803,50 @@ func testELFHeadersSorted(t *testing.T, buildmode string) {
 		i++
 	}
 }
+
+// TestPIEInternalSignal verifies that a CGO_ENABLED=0 internally-linked PIE
+// binary handles signals delivered to the main thread (m0). On FreeBSD/amd64
+// this is a regression test for issue #83823, where rtld set PCB_TLSBASE on m0
+// and runtime.settls only updated %fsbase via AMD64_SET_FSBASE.
+func TestPIEInternalSignal(t *testing.T) {
+	t.Parallel()
+	testenv.MustHaveGoBuild(t)
+	testenv.MustInternalLinkPIE(t)
+
+	const src = `package main
+
+import "runtime"
+
+func init() {
+	// Keep main on m0, where rtld initialized TLS before _rt0.
+	runtime.LockOSThread()
+}
+
+var sink *int
+
+func main() {
+	defer func() {
+		if r := recover(); r == nil {
+			panic("expected nil dereference panic")
+		}
+	}()
+	*sink = 1
+}
+`
+	dir := t.TempDir()
+	srcFile := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(srcFile, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "main")
+
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-buildmode=pie", "-ldflags=-linkmode=internal", "-o", bin, srcFile)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build failed: %v\n%s", err, out)
+	}
+
+	if out, err := testenv.Command(t, bin).CombinedOutput(); err != nil {
+		t.Fatalf("run failed: %v\n%s", err, out)
+	}
+}
